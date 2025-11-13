@@ -9,7 +9,8 @@ const { assign } = require('power-assign');
 const objectHash = (obj, idx) => obj._id || obj.id || `$$index: ${idx}`;
 const diffPatcher = require('jsondiffpatch').create({ objectHash });
 
-const History = require('./diffHistoryModel').model;
+// ✨ MULTI-TENANT: History model will be provided via opts.connection
+// const History = require('./diffHistoryModel').model;
 
 const isValidCb = cb => {
     return cb && typeof cb === 'function';
@@ -32,7 +33,7 @@ function checkRequired(opts, queryObject, updatedObject) {
     }
 }
 
-function saveDiffObject(currentObject, original, updated, opts, queryObject) {
+function saveDiffObject(currentObject, original, updated, opts, queryObject, HistoryModel) {
     const { __user: user, __reason: reason, __session: session } =
         (queryObject && queryObject.options) || currentObject;
 
@@ -57,10 +58,10 @@ function saveDiffObject(currentObject, original, updated, opts, queryObject) {
     const collectionName =
         currentObject.constructor.modelName || queryObject.model.modelName;
 
-    return History.findOne({ collectionId, collectionName })
+    return HistoryModel.findOne({ collectionId, collectionName })
         .sort('-version')
         .then(lastHistory => {
-            const history = new History({
+            const history = new HistoryModel({
                 collectionId,
                 collectionName,
                 diff,
@@ -77,7 +78,7 @@ function saveDiffObject(currentObject, original, updated, opts, queryObject) {
 
 /* eslint-disable complexity */
 
-const saveDiffHistory = (queryObject, currentObject, opts) => {
+const saveDiffHistory = (queryObject, currentObject, opts, HistoryModel) => {
     const queryUpdate = queryObject.getUpdate();
     const schemaOptions = queryObject.model.schema.options || {};
 
@@ -120,15 +121,16 @@ const saveDiffHistory = (queryObject, currentObject, opts) => {
         dbObject,
         updatedObject,
         opts,
-        queryObject
+        queryObject,
+        HistoryModel
     );
 };
 
-const saveDiffs = (queryObject, opts) =>
+const saveDiffs = (queryObject, opts, HistoryModel) =>
     queryObject
         .find(queryObject._conditions)
         .cursor()
-        .eachAsync(result => saveDiffHistory(queryObject, result, opts));
+        .eachAsync(result => saveDiffHistory(queryObject, result, opts, HistoryModel));
 
 // This function is used since jsondiffpatch can't handle type changes from array to object
 // So we will follow flexim type change logic and normalize it for patcher
@@ -166,12 +168,17 @@ const getVersion = (model, id, version, queryOpts, cb) => {
         queryOpts = undefined;
     }
 
+    // ✨ MULTI-TENANT: Get History model from connection if provided
+    const HistoryModel = queryOpts && queryOpts.connection && queryOpts.connection.models['History']
+        ? queryOpts.connection.models['History']
+        : require('./diffHistoryModel').model;
+
     return model
         .findById(id, null, queryOpts)
         .lean({ autopopulate: true })
         .then(latest => {
             latest = latest || {};
-            return History.find(
+            return HistoryModel.find(
                 {
                     collectionName: model.modelName,
                     collectionId: id,
@@ -203,7 +210,13 @@ const getDiffs = (modelName, id, opts, cb) => {
         cb = opts;
         opts = {};
     }
-    return History.find(
+
+    // ✨ MULTI-TENANT: Get History model from connection if provided
+    const HistoryModel = opts && opts.connection && opts.connection.models['History']
+        ? opts.connection.models['History']
+        : require('./diffHistoryModel').model;
+
+    return HistoryModel.find(
         { collectionName: modelName, collectionId: id },
         null,
         opts
@@ -219,16 +232,29 @@ const getDiffs = (modelName, id, opts, cb) => {
         });
 };
 
-const getHistories = (modelName, id, expandableFields, cb) => {
+const getHistories = (modelName, id, expandableFields, opts, cb) => {
     expandableFields = expandableFields || [];
     if (typeof expandableFields === 'function') {
         cb = expandableFields;
         expandableFields = [];
+        opts = {};
     }
+
+    if (typeof opts === 'function') {
+        cb = opts;
+        opts = {};
+    }
+
+    opts = opts || {};
+
+    // ✨ MULTI-TENANT: Get History model from connection if provided
+    const HistoryModel = opts && opts.connection && opts.connection.models['History']
+        ? opts.connection.models['History']
+        : require('./diffHistoryModel').model;
 
     const histories = [];
 
-    return History.find({ collectionName: modelName, collectionId: id })
+    return HistoryModel.find({ collectionName: modelName, collectionId: id })
         .lean()
         .cursor()
         .eachAsync(history => {
@@ -287,6 +313,19 @@ const plugin = function lastModifiedPlugin(schema, opts = {}) {
         }
     }
 
+    // ✨ MULTI-TENANT: Get History model from connection
+    let HistoryModel;
+    if (opts && opts.connection) {
+        // Use History model from provided tenant connection
+        HistoryModel = opts.connection.models['History'];
+        if (!HistoryModel) {
+            throw new Error('History model not found in provided connection. Please create it before adding the plugin.');
+        }
+    } else {
+        // Fallback to global History model for backward compatibility
+        HistoryModel = require('./diffHistoryModel').model;
+    }
+
     if (opts.omit && !Array.isArray(opts.omit)) {
         if (typeof opts.omit === 'string') {
             opts.omit = [opts.omit];
@@ -308,7 +347,9 @@ const plugin = function lastModifiedPlugin(schema, opts = {}) {
                     this,
                     original,
                     this.toObject({ depopulate: true }),
-                    opts
+                    opts,
+                    {},
+                    HistoryModel
                 );
             })
             .then(() => next())
@@ -319,7 +360,7 @@ const plugin = function lastModifiedPlugin(schema, opts = {}) {
         if (checkRequired(opts, this)) {
             return next();
         }
-        saveDiffs(this, opts)
+        saveDiffs(this, opts, HistoryModel)
             .then(() => next())
             .catch(next);
     });
@@ -328,7 +369,7 @@ const plugin = function lastModifiedPlugin(schema, opts = {}) {
         if (checkRequired(opts, this)) {
             return next();
         }
-        saveDiffs(this, opts)
+        saveDiffs(this, opts, HistoryModel)
             .then(() => next())
             .catch(next);
     });
@@ -337,7 +378,7 @@ const plugin = function lastModifiedPlugin(schema, opts = {}) {
         if (checkRequired(opts, this)) {
             return next();
         }
-        saveDiffs(this, opts)
+        saveDiffs(this, opts, HistoryModel)
             .then(() => next())
             .catch(next);
     });
@@ -346,7 +387,7 @@ const plugin = function lastModifiedPlugin(schema, opts = {}) {
         if (checkRequired(opts, this)) {
             return next();
         }
-        saveDiffObject(this, this, {}, opts)
+        saveDiffObject(this, this, {}, opts, {}, HistoryModel)
             .then(() => next())
             .catch(next);
     });
