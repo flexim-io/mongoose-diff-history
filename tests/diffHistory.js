@@ -243,9 +243,10 @@ describe('diffHistory', function () {
                 sample1._id,
                 0,
                 (err, oldSample) => {
-                    expect(err).to.be.null;
+                    if (err) return done(err);
+                    // getVersion uses lean({ autopopulate: true }) even without query options.
                     expect(oldSample).to.be.an('object');
-                    expect(oldSample.toObject()).to.deep.equal(sampleV1);
+                    expect(oldSample).to.deep.equal(sampleV1);
                     done();
                 }
             );

@@ -1,0 +1,65 @@
+name: Multi-tenant CI
+
+on:
+  pull_request:
+    branches: [multi-tenant]
+  merge_group:
+    branches: [multi-tenant]
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+jobs:
+  multi-tenant:
+    name: Multi-tenant tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      mongodb:
+        image: mongo:4.2
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd "mongo --quiet --eval 'db.runCommand({ping:1}).ok'"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact merge candidate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          case "$EVENT_NAME" in
+            pull_request)
+              read -r base head extra <<< "$(git show -s --format=%P HEAD)"
+              test -n "$PR_HEAD" && test -n "$PR_BASE" || exit 1
+              test "$head" = "$PR_HEAD"
+              test -z "$extra"
+              git merge-base --is-ancestor "$PR_BASE" "$base"
+              ;;
+            merge_group)
+              test "$GROUP_HEAD" = "$GITHUB_SHA"
+              test -n "$GROUP_BASE"
+              git merge-base --is-ancestor "$GROUP_BASE" "$GITHUB_SHA"
+              ;;
+            *) exit 1 ;;
+          esac
+          printf 'Event: `%s`\nCandidate: `%s`\nTree: `%s`\n' "$EVENT_NAME" "$GITHUB_SHA" "$(git rev-parse HEAD^{tree})" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts --legacy-peer-deps
+      - run: npm run build --if-present
+      - run: npm test
+        env:
+          CI: true
